@@ -352,3 +352,36 @@ async def test_short_sizing_blocked_below_min_notional():
 
     fc.futures_create_order.assert_not_called()
     assert any("Sizing fallido" in c.args[0] for c in executor.report.call_args_list)
+
+
+# ── Claves de Spot: testnet separado ─────────────────────────────────────────
+
+def _set_keys(monkeypatch, testnet, spot_testnet=("tk", "ts")):
+    monkeypatch.setattr(trading_executor, "TESTNET", testnet)
+    monkeypatch.setattr(trading_executor, "API_KEY", "real_k")
+    monkeypatch.setattr(trading_executor, "API_SECRET", "real_s")
+    monkeypatch.setattr(trading_executor, "SPOT_TESTNET_API_KEY", spot_testnet[0])
+    monkeypatch.setattr(trading_executor, "SPOT_TESTNET_API_SECRET", spot_testnet[1])
+
+
+def test_spot_testnet_uses_separate_keys(monkeypatch):
+    _set_keys(monkeypatch, testnet=True)
+    assert trading_executor.spot_credentials() == ("tk", "ts")
+
+
+def test_spot_real_ignores_testnet_keys(monkeypatch):
+    _set_keys(monkeypatch, testnet=False)
+    assert trading_executor.spot_credentials() == ("real_k", "real_s")
+
+
+def test_spot_testnet_falls_back_to_main_keys(monkeypatch):
+    _set_keys(monkeypatch, testnet=True, spot_testnet=(None, None))
+    assert trading_executor.spot_credentials() == ("real_k", "real_s")
+
+
+def test_executor_builds_spot_client_with_testnet_keys(monkeypatch):
+    _set_keys(monkeypatch, testnet=True)
+    calls = []
+    monkeypatch.setattr(trading_executor, "Client", lambda *a, **k: calls.append((a, k)) or MagicMock())
+    TradingExecutor(order_queue=asyncio.Queue())
+    assert calls[0] == (("tk", "ts"), {"testnet": True})

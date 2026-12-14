@@ -20,6 +20,10 @@ logger = logging.getLogger(__name__)
 API_KEY            = os.getenv('BINANCE_API_KEY')
 API_SECRET         = os.getenv('BINANCE_API_SECRET')
 TESTNET            = os.getenv('BINANCE_TESTNET', 'True').lower() == 'true'
+# El testnet de Spot (testnet.binance.vision) usa claves propias: separarlas deja
+# las claves reales en BINANCE_API_* listas para volver a real cambiando solo BINANCE_TESTNET.
+SPOT_TESTNET_API_KEY    = os.getenv('BINANCE_SPOT_TESTNET_API_KEY')
+SPOT_TESTNET_API_SECRET = os.getenv('BINANCE_SPOT_TESTNET_API_SECRET')
 TRADE_SIZE_USD = float(os.getenv('TRADE_SIZE_USD', '10.0'))
 
 # ── Futures USDT-M (solo SHORT) ──────────────────────────────────────────────
@@ -36,6 +40,23 @@ FUTURES_LEVERAGE         = int(os.getenv('FUTURES_LEVERAGE', '1'))
 FUTURES_MAX_NOTIONAL_USD = float(os.getenv('FUTURES_MAX_NOTIONAL_USD', '5000'))
 
 
+def spot_credentials():
+    """
+    Claves de Spot según el modo. En testnet usa BINANCE_SPOT_TESTNET_API_*;
+    si faltan, cae a BINANCE_API_* (comportamiento previo) y lo advierte, porque
+    unas claves reales en el testnet dan -2015 en cada orden.
+    """
+    if not TESTNET:
+        return API_KEY, API_SECRET
+    if SPOT_TESTNET_API_KEY and SPOT_TESTNET_API_SECRET:
+        return SPOT_TESTNET_API_KEY, SPOT_TESTNET_API_SECRET
+    logger.warning(
+        "BINANCE_TESTNET=True sin BINANCE_SPOT_TESTNET_API_KEY/SECRET: se usan BINANCE_API_*. "
+        "Si son claves reales, Binance las rechaza en el testnet (-2015)."
+    )
+    return API_KEY, API_SECRET
+
+
 class TradingExecutor:
     """
     Un TradingExecutor por bot. `notify_fn` es la función async usada para
@@ -46,7 +67,8 @@ class TradingExecutor:
         self.order_queue = order_queue
         self.notify_fn = notify_fn
         if TESTNET:
-            self.client = Client(API_KEY, API_SECRET, testnet=True)
+            key, secret = spot_credentials()
+            self.client = Client(key, secret, testnet=True)
             logger.info("Modo TESTNET (simulación)")
         else:
             self.client = Client(API_KEY, API_SECRET)

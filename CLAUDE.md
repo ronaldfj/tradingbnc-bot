@@ -27,7 +27,8 @@ python3 -m pytest tests/test_trading_executor.py::test_buy_blocked_when_usdt_bal
 ## Configuration (`.env`)
 
 - `BINANCE_API_KEY`, `BINANCE_API_SECRET` — Binance credentials.
-- `BINANCE_TESTNET` — `True`/`False`; selects testnet vs. real trading (`trading_executor.py`).
+- `BINANCE_TESTNET` — `True`/`False`; selects Spot testnet vs. real trading (`trading_executor.py`).
+- `BINANCE_SPOT_TESTNET_API_KEY`, `BINANCE_SPOT_TESTNET_API_SECRET` — Spot testnet (testnet.binance.vision) keys, used only when `BINANCE_TESTNET=True`, so the real keys in `BINANCE_API_*` stay untouched. Missing → falls back to `BINANCE_API_*` with a warning (real keys on testnet = -2015 on every order).
 - `TRADE_SIZE_USD` — fixed USDT size per trade (default `10.0`). The quantity parsed from the Telegram signal is **ignored** for entry sizing — `execute_order` always recomputes quantity from `TRADE_SIZE_USD / entry_price`.
 - `FUTURES_SHORTS` — `True` (default) routes SHORT to Futures USDT-M; `False` = old Spot SELL path (needs the coin in balance).
 - `BINANCE_FUTURES_TESTNET` — default `True`, **independent of `BINANCE_TESTNET`**: going real on shorts must be explicit.
