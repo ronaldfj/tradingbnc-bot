@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import trading_executor
 from trading_executor import TradingExecutor
 
 SYMBOL = "BTCUSDT"
@@ -50,7 +51,9 @@ async def test_buy_blocked_when_usdt_balance_insufficient():
 
 
 @pytest.mark.asyncio
-async def test_sell_blocked_when_base_asset_balance_insufficient():
+async def test_sell_blocked_when_base_asset_balance_insufficient(monkeypatch):
+    # Ruta Spot para SELL (con FUTURES_SHORTS apagado)
+    monkeypatch.setattr(trading_executor, "FUTURES_SHORTS", False)
     client = MagicMock()
     client.get_symbol_ticker.return_value = {"price": "20000.0"}
     client.get_symbol_info.return_value = LOT_SIZE_FILTERS
@@ -219,3 +222,133 @@ async def test_start_loop_survives_unexpected_exception_in_one_order():
     assert any(
         "Error inesperado" in call.args[0] for call in executor.report.call_args_list
     )
+
+
+# ── Futures USDT-M (SHORT) ───────────────────────────────────────────────────
+
+FUT_SYMBOL = "SOLUSDT"
+FUT_EXCHANGE_INFO = {
+    "symbols": [{
+        "symbol": FUT_SYMBOL,
+        "filters": [
+            {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+            {"filterType": "LOT_SIZE", "stepSize": "0.01", "minQty": "0.01", "maxQty": "1000000"},
+            {"filterType": "MARKET_LOT_SIZE", "stepSize": "0.01", "minQty": "0.01", "maxQty": "5000"},
+            {"filterType": "MIN_NOTIONAL", "notional": "5"},
+        ],
+    }]
+}
+
+
+def make_futures_client(available="10000", position_amt="0"):
+    fc = MagicMock()
+    fc.futures_symbol_ticker.return_value = {"price": "57.00"}
+    fc.futures_exchange_info.return_value = FUT_EXCHANGE_INFO
+    fc.futures_position_information.return_value = [{"positionAmt": position_amt}]
+    fc.futures_account_balance.return_value = [{"asset": "USDT", "availableBalance": available}]
+    fc.futures_create_order.return_value = {
+        "orderId": 7, "status": "FILLED", "avgPrice": "57.00", "executedQty": "10.00",
+    }
+    fc.futures_create_algo_order.side_effect = [{"algoId": 1001}, {"algoId": 1002}]
+    return fc
+
+
+def make_futures_executor(fc, spot_client=None):
+    executor = make_executor(spot_client or MagicMock())
+    executor.futures_client = fc
+    return executor
+
+
+def make_short(quantity=10.0):
+    return {"symbol": FUT_SYMBOL, "side": "SELL", "quantity": quantity,
+            "tp_percent": 3.0, "sl_percent": 2.0}
+
+
+@pytest.mark.asyncio
+async def test_short_goes_to_futures_not_spot():
+    spot = MagicMock()
+    fc = make_futures_client()
+    executor = make_futures_executor(fc, spot)
+    await executor.execute_order(make_short())
+
+    spot.order_market_sell.assert_not_called()
+    spot.get_account.assert_not_called()
+    fc.futures_create_order.assert_called_once()
+    kwargs = fc.futures_create_order.call_args.kwargs
+    assert kwargs["side"] == "SELL" and kwargs["type"] == "MARKET"
+    assert kwargs["quantity"] == "10.00"  # qty de la señal (riesgo), no TRADE_SIZE_USD
+
+
+@pytest.mark.asyncio
+async def test_short_places_sl_and_tp_on_fill_price():
+    fc = make_futures_client()
+    executor = make_futures_executor(fc)
+    await executor.execute_order(make_short())
+
+    calls = [c.kwargs for c in fc.futures_create_algo_order.call_args_list]
+    sl = next(c for c in calls if c["type"] == "STOP_MARKET")
+    tp = next(c for c in calls if c["type"] == "TAKE_PROFIT_MARKET")
+    assert sl["side"] == tp["side"] == "BUY"
+    assert sl["closePosition"] == tp["closePosition"] == "true"
+    assert float(sl["triggerPrice"]) == pytest.approx(58.14)  # 57 × 1.02
+    assert float(tp["triggerPrice"]) == pytest.approx(55.29)  # 57 × 0.97
+    # El SL se coloca antes que el TP
+    assert calls[0]["type"] == "STOP_MARKET"
+    reports = [c.args[0] for c in executor.report.call_args_list]
+    assert any("SHORT ejecutado" in r for r in reports)
+    assert any("Salidas colocadas" in r for r in reports)
+
+
+@pytest.mark.asyncio
+async def test_short_notional_capped(monkeypatch):
+    monkeypatch.setattr(trading_executor, "FUTURES_MAX_NOTIONAL_USD", 570.0)
+    fc = make_futures_client()
+    executor = make_futures_executor(fc)
+    await executor.execute_order(make_short(quantity=100.0))  # $5,700 de notional
+
+    assert fc.futures_create_order.call_args.kwargs["quantity"] == "10.00"
+
+
+@pytest.mark.asyncio
+async def test_short_blocked_when_margin_insufficient():
+    fc = make_futures_client(available="50")  # necesita $570 a 1x
+    executor = make_futures_executor(fc)
+    await executor.execute_order(make_short())
+
+    fc.futures_create_order.assert_not_called()
+    assert any("Margen insuficiente" in c.args[0] for c in executor.report.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_short_blocked_when_position_already_open():
+    fc = make_futures_client(position_amt="-10.0")
+    executor = make_futures_executor(fc)
+    await executor.execute_order(make_short())
+
+    fc.futures_create_order.assert_not_called()
+    assert any("Ya hay una posición abierta" in c.args[0] for c in executor.report.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_short_closed_at_market_if_sl_fails():
+    from binance.exceptions import BinanceAPIException
+
+    fc = make_futures_client()
+    fc.futures_create_algo_order.side_effect = BinanceAPIException(MagicMock(status_code=400, text="{}"), 400, "{}")
+    executor = make_futures_executor(fc)
+    await executor.execute_order(make_short())
+
+    assert fc.futures_create_order.call_count == 2
+    close = fc.futures_create_order.call_args_list[1].kwargs
+    assert close["side"] == "BUY" and close["reduceOnly"] == "true"
+    assert any("Posición cerrada a mercado" in c.args[0] for c in executor.report.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_short_sizing_blocked_below_min_notional():
+    fc = make_futures_client()
+    executor = make_futures_executor(fc)
+    await executor.execute_order(make_short(quantity=0.05))  # $2.85 < $5
+
+    fc.futures_create_order.assert_not_called()
+    assert any("Sizing fallido" in c.args[0] for c in executor.report.call_args_list)

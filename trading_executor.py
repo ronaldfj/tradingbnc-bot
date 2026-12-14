@@ -1,6 +1,8 @@
 """
 Consume órdenes de una cola y ejecuta el ciclo de vida completo en Binance:
-sizing en USDT fijo -> validación de saldo -> orden de mercado -> OCO de TP/SL.
+- LONG (BUY): Spot — sizing en USDT fijo -> validación de saldo -> orden de mercado -> OCO de TP/SL.
+- SHORT (SELL): Futures USDT-M (si FUTURES_SHORTS) — en Spot no se puede vender en corto
+  sin tener la moneda. Venta a mercado + TAKE_PROFIT_MARKET/STOP_MARKET con closePosition.
 Ver CLAUDE.md para el detalle de arquitectura y el porqué de cada decisión.
 """
 import asyncio
@@ -20,6 +22,19 @@ API_SECRET         = os.getenv('BINANCE_API_SECRET')
 TESTNET            = os.getenv('BINANCE_TESTNET', 'True').lower() == 'true'
 TRADE_SIZE_USD = float(os.getenv('TRADE_SIZE_USD', '10.0'))
 
+# ── Futures USDT-M (solo SHORT) ──────────────────────────────────────────────
+# Testnet por default e independiente de BINANCE_TESTNET: pasar shorts a real
+# tiene que ser una decisión explícita. El testnet de Futures
+# (testnet.binancefuture.com) usa claves propias, distintas del testnet de Spot.
+FUTURES_SHORTS           = os.getenv('FUTURES_SHORTS', 'True').lower() == 'true'
+FUTURES_TESTNET          = os.getenv('BINANCE_FUTURES_TESTNET', 'True').lower() == 'true'
+FUTURES_API_KEY          = os.getenv('BINANCE_FUTURES_API_KEY') or API_KEY
+FUTURES_API_SECRET       = os.getenv('BINANCE_FUTURES_API_SECRET') or API_SECRET
+FUTURES_LEVERAGE         = int(os.getenv('FUTURES_LEVERAGE', '1'))
+# Tope de notional por trade: la qty viene de la señal (riesgo fijo / distancia al SL),
+# y un SL muy pegado dispararía el tamaño.
+FUTURES_MAX_NOTIONAL_USD = float(os.getenv('FUTURES_MAX_NOTIONAL_USD', '5000'))
+
 
 class TradingExecutor:
     """
@@ -36,6 +51,24 @@ class TradingExecutor:
         else:
             self.client = Client(API_KEY, API_SECRET)
             logger.info(f"Modo REAL | Tamaño por trade: ${TRADE_SIZE_USD:.2f} USDT")
+        # Cliente de Futures: perezoso (el constructor de Client hace un ping de red).
+        self._futures_client = None
+        self._futures_filters_cache = {}
+        if FUTURES_SHORTS:
+            logger.info(
+                f"SHORT → Futures USDT-M ({'TESTNET' if FUTURES_TESTNET else 'REAL'}) | "
+                f"leverage {FUTURES_LEVERAGE}x | tope notional ${FUTURES_MAX_NOTIONAL_USD:,.0f}"
+            )
+
+    @property
+    def futures_client(self):
+        if self._futures_client is None:
+            self._futures_client = Client(FUTURES_API_KEY, FUTURES_API_SECRET, testnet=FUTURES_TESTNET)
+        return self._futures_client
+
+    @futures_client.setter
+    def futures_client(self, client):
+        self._futures_client = client
 
     # ── Arranque ──────────────────────────────────────────────────────────────
     async def start(self):
@@ -109,6 +142,9 @@ class TradingExecutor:
         3) verificación de saldo, 4) orden de mercado, 5) OCO de TP/SL al
         precio real de fill. Cualquier fallo reporta y corta ahí (no reintenta).
         """
+        if order['side'] == 'SELL' and FUTURES_SHORTS:
+            return await self.execute_futures_short(order)
+
         symbol   = order['symbol']
         side     = order['side']           # 'BUY' | 'SELL'
         tp_pct   = order['tp_percent']     # porcentaje, ej: 4.11
@@ -281,6 +317,184 @@ class TradingExecutor:
         except BinanceAPIException as e:
             logger.error(f"Error OCO: {e}")
             await self.report(f"⚠️ Orden entrada OK pero error en OCO: {e}")
+
+    # ── Futures USDT-M: SHORT ────────────────────────────────────────────────
+    def _round_tick(self, price: float, tick: float) -> float:
+        if tick <= 0:
+            return price
+        return round(round(price / tick) * tick, self._precision_from_step(tick))
+
+    def _get_futures_filters(self, symbol: str) -> dict:
+        """Filtros de Futures (distintos de Spot: MARKET_LOT_SIZE, MIN_NOTIONAL.notional)."""
+        if symbol in self._futures_filters_cache:
+            return self._futures_filters_cache[symbol]
+        info = self.futures_client.futures_exchange_info()
+        sym = next((x for x in info['symbols'] if x['symbol'] == symbol), None)
+        if sym is None:
+            raise ValueError(f"{symbol} no existe en Binance Futures USDT-M")
+        f = {x['filterType']: x for x in sym['filters']}
+        lot = f.get('MARKET_LOT_SIZE') or f['LOT_SIZE']
+        # MARKET_LOT_SIZE puede traer stepSize 0 en algunos símbolos → usar LOT_SIZE
+        step = float(lot['stepSize']) or float(f['LOT_SIZE']['stepSize'])
+        result = {
+            'step_size': step,
+            'min_qty': max(float(lot['minQty']), float(f['LOT_SIZE']['minQty'])),
+            'max_qty': float(lot.get('maxQty') or 0) or float('inf'),
+            'tick_size': float(f['PRICE_FILTER']['tickSize']),
+            'min_notional': float((f.get('MIN_NOTIONAL') or {}).get('notional', 5.0)),
+        }
+        self._futures_filters_cache[symbol] = result
+        return result
+
+    async def execute_futures_short(self, order):
+        """
+        SHORT en Futures USDT-M (one-way mode, margen ISOLATED):
+        1) precio, filtros y qty (de la señal, por riesgo; tope FUTURES_MAX_NOTIONAL_USD),
+        2) no abrir si ya hay posición en el símbolo, 3) margen/leverage + saldo,
+        4) venta a mercado, 5) TP (TAKE_PROFIT_MARKET) y SL (STOP_MARKET) con
+        closePosition sobre el precio real de fill. Si el SL no se puede colocar,
+        cierra la posición a mercado: nunca deja un short sin stop.
+        """
+        fc     = self.futures_client
+        symbol = order['symbol']
+        tp_pct = order['tp_percent']
+        sl_pct = order['sl_percent']
+        mode   = 'TESTNET' if FUTURES_TESTNET else 'REAL'
+
+        # 1 — Precio + filtros + sizing
+        try:
+            price   = float(fc.futures_symbol_ticker(symbol=symbol)['price'])
+            filters = self._get_futures_filters(symbol)
+        except (BinanceAPIException, ValueError, KeyError) as e:
+            logger.error(f"Futures {symbol}: no se pudo leer precio/filtros: {e}")
+            await self.report(f"❌ SHORT {symbol} (Futures {mode}): no se pudo leer precio/filtros: {e}")
+            return
+
+        step = filters['step_size']
+        raw_qty = float(order.get('quantity') or 0) or (TRADE_SIZE_USD / price)
+        capped = False
+        if raw_qty * price > FUTURES_MAX_NOTIONAL_USD:
+            raw_qty = FUTURES_MAX_NOTIONAL_USD / price
+            capped = True
+        qty = min(self._round_step(raw_qty, step), filters['max_qty'])
+        qty_str = f"{qty:.{self._precision_from_step(step)}f}"
+        notional = qty * price
+
+        if qty < filters['min_qty'] or notional < filters['min_notional']:
+            msg = (
+                f"Sizing fallido para SHORT {symbol} (Futures {mode})\n"
+                f"  qty {qty_str} × ${price:,.4f} = ${notional:.2f} "
+                f"(mín qty {filters['min_qty']}, mín notional ${filters['min_notional']:.2f})"
+            )
+            logger.error(msg)
+            await self.report(f"⚠️ {msg}")
+            return
+
+        # 2 — No duplicar: si ya hay posición abierta en el símbolo, no abrir otra
+        try:
+            positions = fc.futures_position_information(symbol=symbol)
+            open_amt = sum(float(p.get('positionAmt', 0)) for p in positions)
+            if open_amt != 0:
+                msg = f"Ya hay una posición abierta en {symbol} (qty {open_amt}); no se abre otra."
+                logger.warning(msg)
+                await self.report(f"⚠️ SHORT {symbol} (Futures {mode}): {msg}")
+                return
+        except BinanceAPIException as e:
+            logger.warning(f"No se pudo leer posición de {symbol}: {e}")
+
+        # 3 — Margen aislado + leverage + saldo
+        try:
+            fc.futures_change_margin_type(symbol=symbol, marginType='ISOLATED')
+        except BinanceAPIException as e:
+            if getattr(e, 'code', None) != -4046:  # -4046: ya estaba en ISOLATED
+                logger.warning(f"No se pudo fijar margen ISOLATED en {symbol}: {e}")
+        try:
+            fc.futures_change_leverage(symbol=symbol, leverage=FUTURES_LEVERAGE)
+        except BinanceAPIException as e:
+            logger.error(f"No se pudo fijar leverage {FUTURES_LEVERAGE}x en {symbol}: {e}")
+            await self.report(f"❌ SHORT {symbol} (Futures {mode}): no se pudo fijar leverage: {e}")
+            return
+
+        margin_needed = notional / FUTURES_LEVERAGE
+        try:
+            balances = fc.futures_account_balance()
+            usdt = next((b for b in balances if b.get('asset') == 'USDT'), {})
+            available = float(usdt.get('availableBalance', usdt.get('balance', 0)))
+            logger.info(f"Futures saldo USDT disponible: {available:.2f} | margen necesario: {margin_needed:.2f}")
+            if available < margin_needed:
+                msg = (
+                    f"Margen insuficiente para SHORT {symbol} (Futures {mode})\n"
+                    f"  Necesario: ${margin_needed:.2f} USDT ({FUTURES_LEVERAGE}x) | Disponible: ${available:.2f} USDT"
+                )
+                logger.error(msg)
+                await self.report(f"⚠️ {msg}")
+                return
+        except BinanceAPIException as e:
+            logger.warning(f"No se pudo verificar saldo de Futures: {e}")
+
+        # 4 — Venta a mercado
+        try:
+            resp = fc.futures_create_order(
+                symbol=symbol, side='SELL', type='MARKET',
+                quantity=qty_str, newOrderRespType='RESULT',
+            )
+            entry_price = float(resp.get('avgPrice') or 0) or price
+            filled_qty  = float(resp.get('executedQty') or qty)
+            logger.info(f"Futures SHORT ejecutado: {resp}")
+            await self.report(
+                f"✅ SHORT ejecutado (Futures {mode})\n"
+                f"  Par: {symbol} | ID: {resp.get('orderId', '?')} | Estado: {resp.get('status', '?')}\n"
+                f"  Precio: ${entry_price:,.4f} | Qty: {filled_qty:g} | Notional: ~${filled_qty * entry_price:,.2f}\n"
+                f"  Leverage: {FUTURES_LEVERAGE}x aislado"
+                + (f"\n  ⚠️ Qty recortada al tope de ${FUTURES_MAX_NOTIONAL_USD:,.0f}" if capped else "")
+            )
+        except BinanceAPIException as e:
+            logger.error(f"Error en SHORT Futures {symbol}: {e}")
+            await self.report(f"❌ Error entrada SHORT {symbol} (Futures {mode}): {e}")
+            return
+
+        # 5 — SL y TP (algo orders, closePosition) sobre el precio real de fill
+        tick     = filters['tick_size']
+        sl_price = self._round_tick(entry_price * (1 + sl_pct / 100), tick)
+        tp_price = self._round_tick(entry_price * (1 - tp_pct / 100), tick)
+        exit_common = dict(
+            algoType='CONDITIONAL', symbol=symbol, side='BUY',
+            closePosition='true', workingType='MARK_PRICE',
+        )
+
+        # SL primero: es el que no puede faltar.
+        try:
+            sl_resp = fc.futures_create_algo_order(type='STOP_MARKET', triggerPrice=str(sl_price), **exit_common)
+        except BinanceAPIException as e:
+            logger.error(f"Error colocando SL de {symbol}: {e} — cerrando posición a mercado")
+            try:
+                fc.futures_create_order(
+                    symbol=symbol, side='BUY', type='MARKET',
+                    quantity=f"{filled_qty:.{self._precision_from_step(step)}f}", reduceOnly='true',
+                )
+                await self.report(
+                    f"🚨 SHORT {symbol} (Futures {mode}): no se pudo colocar el SL ({e}). "
+                    f"Posición cerrada a mercado."
+                )
+            except BinanceAPIException as e2:
+                await self.report(
+                    f"🚨🚨 SHORT {symbol} (Futures {mode}) SIN STOP: falló el SL ({e}) "
+                    f"y también el cierre ({e2}). Cerrar a mano YA."
+                )
+            return
+
+        try:
+            tp_resp = fc.futures_create_algo_order(type='TAKE_PROFIT_MARKET', triggerPrice=str(tp_price), **exit_common)
+            tp_line = f"TP: ${tp_price:,.6g} (-{tp_pct}%) | ID {tp_resp.get('algoId', '?')}"
+        except BinanceAPIException as e:
+            logger.error(f"Error colocando TP de {symbol}: {e}")
+            tp_line = f"⚠️ TP no colocado ({e}) — el SL sí está activo"
+
+        await self.report(
+            f"🎯 Salidas colocadas (Futures {mode})\n"
+            f"  SL: ${sl_price:,.6g} (+{sl_pct}%) | ID {sl_resp.get('algoId', '?')}\n"
+            f"  {tp_line}"
+        )
 
     # ── Reporte ───────────────────────────────────────────────────────────────
     async def report(self, message):

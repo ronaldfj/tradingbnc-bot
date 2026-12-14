@@ -1,0 +1,7 @@
+# >=1.0.38: órdenes condicionales de Futures vía /fapi/v1/algoOrder (Binance las migró en dic 2025)
+python-binance>=1.0.38
+python-telegram-bot>=20.0
+python-dotenv
+telethon
+pytest
+pytest-asyncio
